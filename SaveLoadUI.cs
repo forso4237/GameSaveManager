@@ -1,139 +1,135 @@
 using System;
-using System.Collections.Generic;
+using System.Collections;
 using BTD_Mod_Helper;
+using BTD_Mod_Helper.Api;
 using BTD_Mod_Helper.Api.Components;
 using BTD_Mod_Helper.Api.Enums;
-using Il2CppAssets.Scripts.Unity.UI_New;
+using BTD_Mod_Helper.UI.BTD6;
+using Il2Cpp;
+using Il2CppAssets.Scripts.Unity.UI_New.Main;
+using Il2CppAssets.Scripts.Unity.UI_New.Pause;
+using Il2CppTMPro;
+using MelonLoader;
 using UnityEngine;
+using UnityEngine.UI;
 using Mod = GameSaveManager.GameSaveManager;
 
 namespace GameSaveManager;
 
 public static class SaveLoadUI
 {
-    private const string PanelName = "GameSaveManagerPanel";
-    private static ModHelperText folderLabel;
+    private const string ButtonName = "GameSaveManagerBtn";
 
-    public static void OnMatchStart() => Apply(false);
-    public static void OnPause(bool paused) => Apply(paused);
+    private const string MainMenuLabel = "Play From Save";
+    private const float MainMenuScale = 0.7f;
 
-    public static void OnMatchEnd()
+    private static MainMenu _menu;
+    private static GameObject _button;
+    private static RectTransform _picture;
+    private static NK_TextMeshProUGUI _label;
+
+    public static void OnMainMenu()
     {
+        _button = null;
+        _menu = null;
         try
         {
-            var go = Find();
-            if (go != null) go.SetActive(false);
+            if (!Mod.MainMenuButton) return;
+            _menu = MainMenuUI.GetCanvas()?.GetComponentInChildren<MainMenu>();
+            var mods = _menu == null ? null : _menu.transform.Find("BottomButtonGroup/Mods");
+            if (mods == null) return;
+
+            var old = mods.parent.Find(ButtonName);
+            _button = old != null ? old.gameObject : CopyModsButton(mods.gameObject);
+            _picture = _button.GetComponentInChildren<Button>(true).transform.Cast<RectTransform>();
+            _label = _button.GetComponentInChildren<NK_TextMeshProUGUI>();
         }
-        catch (Exception e) { ModHelper.Warning<Mod>(e); }
-    }
-
-    private static void Apply(bool paused)
-    {
-        try
+        catch (Exception e)
         {
-            var mode = (ButtonPlacement) Mod.ButtonLocation;
-
-            bool visible = mode switch
-            {
-                ButtonPlacement.OnScreenDuringGame => true,
-                ButtonPlacement.PauseMenuOnly => paused,
-                _ => false
-            };
-
-            if (!visible)
-            {
-                var existing = Find();
-                if (existing != null) existing.SetActive(false);
-                return;
-            }
-
-            var go = EnsurePanel();
-            if (go == null) return;
-            go.SetActive(true);
-            go.transform.SetAsLastSibling();
-            UpdateFolderLabel();
+            ModHelper.Warning<Mod>(e);
+            _button = null;
         }
-        catch (Exception e) { ModHelper.Warning<Mod>(e); }
     }
 
-    private static GameObject Find()
+    private static GameObject CopyModsButton(GameObject mods)
     {
-        if (CommonForegroundScreen.instance == null) return null;
-        var t = CommonForegroundScreen.instance.transform.FindChild(PanelName);
-        return t != null ? t.gameObject : null;
+        var button = mods.Duplicate(mods.transform.parent);
+        button.name = ButtonName;
+        button.transform.localScale = mods.transform.localScale * MainMenuScale;
+
+        foreach (var match in button.GetComponentsInChildren<MatchLocalPosition>(true)) UnityEngine.Object.Destroy(match);
+
+        foreach (var child in button.GetComponentsInChildren<Transform>(true))
+            if (child.name.StartsWith("ParagonAvailable")) child.gameObject.SetActive(false);
+
+        button.GetComponentInChildrenByName<Image>("Button").SetSprite(ModContent.GetSprite<Mod>("PlayFromSaveBtn"));
+        button.GetComponentInChildren<Button>(true).SetOnClick(SavesMenu.OpenMenu);
+
+        var label = button.GetComponentInChildren<NK_TextMeshProUGUI>();
+        label.AutoLocalize = false;
+        label.localizeKey = MainMenuLabel;
+        label.SetText(MainMenuLabel);
+        label.enableWordWrapping = false;
+        label.overflowMode = TextOverflowModes.Overflow;
+        return button;
     }
 
-    private static GameObject EnsurePanel()
+    public static void UpdateMainMenu()
     {
-        var existing = Find();
-        if (existing != null) return existing;
-        if (CommonForegroundScreen.instance == null) return null;
+        if (_button == null || _menu == null || _picture == null) return;
 
-        var parent = CommonForegroundScreen.instance.transform;
+        var play = _menu.playBtn;
+        var show = Mod.MainMenuButton && play != null && play.gameObject.activeInHierarchy;
+        if (_button.activeSelf != show) _button.SetActive(show);
+        if (!show) return;
 
-        var panel = parent.gameObject.AddModHelperPanel(
-            new Info(PanelName, 240, 0, 360, 560, new Vector2(0, 0.5f)),
-            VanillaSprites.MainBGPanelBlue);
+        if (_label != null && _label.text != MainMenuLabel) _label.SetText(MainMenuLabel);
 
-        panel.AddText(new Info("Title", 0, 225, 320, 55), "Save State", 38f);
+        var playBox = WorldBox(play.transform.Cast<RectTransform>());
+        var picture = WorldBox(_picture);
+        var bottom = picture.yMin;
+        if (_label != null) bottom = Mathf.Min(bottom, WorldBox(_label.rectTransform).yMin);
 
-        var prev = panel.AddButton(
-            new Info("Prev", -120, 130, 75, 75), VanillaSprites.BlueBtnSquare,
-            new Action(() => ChangeFolder(-1)));
-        prev.AddText(new Info("Label", InfoPreset.FillParent), "<", 50f);
-
-        folderLabel = panel.AddText(new Info("Folder", 0, 130, 170, 60), "General", 32f);
-
-        var next = panel.AddButton(
-            new Info("Next", 120, 130, 75, 75), VanillaSprites.BlueBtnSquare,
-            new Action(() => ChangeFolder(1)));
-        next.AddText(new Info("Label", InfoPreset.FillParent), ">", 50f);
-
-        var save = panel.AddButton(
-            new Info("SaveBtn", 0, 35, 280, 90), VanillaSprites.GreenBtn,
-            new Action(() => GameStateManager.Save()));
-        save.AddText(new Info("Label", InfoPreset.FillParent), "Save", 44f);
-
-        var load = panel.AddButton(
-            new Info("LoadBtn", 0, -65, 280, 90), VanillaSprites.BlueBtnLong,
-            new Action(() => GameStateManager.QuickLoad()));
-        load.AddText(new Info("Label", InfoPreset.FillParent), "Quick Load", 34f);
-
-        var catalog = panel.AddButton(
-            new Info("CatBtn", 0, -165, 280, 90), VanillaSprites.BlueBtnLong,
-            new Action(() => SaveCatalogUI.Open()));
-        catalog.AddText(new Info("Label", InfoPreset.FillParent), "Catalog", 38f);
-
-        return panel.gameObject;
+        var move = new Vector3(playBox.center.x - picture.center.x, playBox.yMax + playBox.height * 0.06f - bottom, 0);
+        if (move.sqrMagnitude > 0.0001f) _button.transform.position += move;
     }
 
-    private static void ChangeFolder(int delta)
+    private static Rect WorldBox(RectTransform t)
     {
+        Vector2 a = t.TransformPoint(t.rect.min), b = t.TransformPoint(t.rect.max);
+        return Rect.MinMaxRect(Mathf.Min(a.x, b.x), Mathf.Min(a.y, b.y), Mathf.Max(a.x, b.x), Mathf.Max(a.y, b.y));
+    }
+
+    private static Sprite Icon => ModContent.GetSprite<Mod>("SaveIcon");
+
+    public static void OnPause(PauseScreen pauseScreen)
+    {
+        if (Mod.PauseMenuButton) MelonCoroutines.Start(AddButton(pauseScreen));
+    }
+
+    private static IEnumerator AddButton(PauseScreen pauseScreen)
+    {
+        yield return null;
+
         try
         {
-            var folders = SaveStore.ListFolders();
-            if (folders.Count == 0) folders.Add(SaveStore.DefaultFolder);
+            if (pauseScreen == null) yield break;
+            var group = pauseScreen.sidePanel.transform.GetChild(0).gameObject;
+            if (group.transform.Find(ButtonName) != null) yield break;
 
-            int idx = folders.IndexOf(Mod.CurrentFolder);
-            if (idx < 0) idx = 0;
+            var hotkeys = group.GetComponentInChildrenByName<RectTransform>("Hotkeys");
+            if (hotkeys == null) yield break;
 
-            int n = folders.Count;
-            idx = (((idx + delta) % n) + n) % n;
+            var copy = hotkeys.gameObject.Duplicate(group.transform);
+            copy.name = ButtonName;
+            copy.GetComponent<Button>().SetOnClick(SavesMenu.OpenMenu);
+            var picture = copy.GetComponentInChildrenByName<Image>("Image");
+            picture.SetSprite(Icon);
+            picture.transform.Cast<RectTransform>().sizeDelta = new Vector2(170, 170);
 
-            Mod.CurrentFolder.SetValueAndSave(folders[idx]);
-            UpdateFolderLabel();
-        }
-        catch (Exception e) { ModHelper.Warning<Mod>(e); }
-    }
-
-    private static void UpdateFolderLabel()
-    {
-        try
-        {
-            if (folderLabel == null) return;
-            string folder = Mod.CurrentFolder;
-            int count = SaveStore.ListSaves(folder).Count;
-            folderLabel.SetText(count > 0 ? $"{folder}\n({count})" : $"{folder}\n(empty)");
+            var label = copy.GetComponentInChildren<NK_TextMeshProUGUI>();
+            label.AutoLocalize = false;
+            label.SetText("Saves");
         }
         catch (Exception e) { ModHelper.Warning<Mod>(e); }
     }

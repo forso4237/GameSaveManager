@@ -6,7 +6,10 @@ using BTD_Mod_Helper.Api.Testing;
 using MelonLoader;
 using UnityEngine;
 using Il2CppAssets.Scripts.Models.Towers;
+using Il2CppAssets.Scripts.Models.Towers.Behaviors;
 using Il2CppAssets.Scripts.Simulation.Towers;
+using Il2CppAssets.Scripts.Simulation.Towers.Behaviors;
+using Il2CppAssets.Scripts.Unity;
 using Il2CppAssets.Scripts.Unity.UI_New.InGame;
 using Mod = GameSaveManager.GameSaveManager;
 
@@ -14,14 +17,15 @@ namespace GameSaveManager;
 
 public static class GameStateManager
 {
+    private const int WaitFrames = 120;
 
-    public static void Save()
+    public static void Save(Action onSaved = null)
     {
         try
         {
             var save = Capture();
             if (save == null) return;
-            SaveDialogs.OpenNameDialog(save);
+            SaveDialogs.OpenSave(save, onSaved);
         }
         catch (Exception e)
         {
@@ -50,7 +54,7 @@ public static class GameStateManager
             {
                 var tower = tts?.tower;
                 var model = tower?.towerModel;
-                if (model == null) continue;
+                if (model == null || IsSpawned(model)) continue;
 
                 var pos = tower.Position.ToVector2();
 
@@ -64,7 +68,8 @@ public static class GameStateManager
                     IsParagon = model.isParagon,
                     Tier0 = TierAt(model, 0),
                     Tier1 = TierAt(model, 1),
-                    Tier2 = TierAt(model, 2)
+                    Tier2 = TierAt(model, 2),
+                    Paragon = model.isParagon ? ReadParagon(tower) : null
                 });
             }
 
@@ -102,9 +107,9 @@ public static class GameStateManager
         try
         {
             if (s != null && !string.IsNullOrEmpty(s.Map))
-                return s.Round > 0 ? $"{s.Map} R{s.Round}" : s.Map;
+                return s.Round > 0 ? $"{Kit.MapName(s.Map)} R{s.Round}" : Kit.MapName(s.Map);
         }
-        catch {  }
+        catch { }
         return "Save " + DateTime.Now.ToString("MMM d HH:mm");
     }
 
@@ -128,7 +133,7 @@ public static class GameStateManager
             }
 
             Notify($"Quick-loading most recent: \"{recent.DisplayName}\" ({recent.Folder}).");
-            LoadGame(recent.Data);
+            Launcher.Play(recent.Data);
         }
         catch (Exception e)
         {
@@ -173,7 +178,7 @@ public static class GameStateManager
             }
 
             var name = string.IsNullOrWhiteSpace(save.Name) ? DefaultSaveName(save) : save.Name;
-            var r = SaveStore.Write(folder, name, save);
+            var r = SaveStore.Write(folder, name, save, true);
             if (r != null)
             {
                 Notify($"Imported \"{r.DisplayName}\" into {r.Folder}.");
@@ -193,61 +198,167 @@ public static class GameStateManager
 
     private static IEnumerator LoadRoutine(SavedGame save)
     {
-        Notify($"Loading \"{(string.IsNullOrEmpty(save.Name) ? "save" : save.Name)}\" " +
-               $"({save.Towers.Count} towers)... reload on the same map you saved on.");
-
-        ClearExistingTowers();
-        yield return null;
-
-        GiveTempCash();
-        yield return null;
-
-        int placed = 0;
+        var towers = new List<(SavedTower Saved, TowerModel Model, bool IsBase)>();
         foreach (var st in save.Towers)
         {
             if (st == null) continue;
+            var model = FindModel(st, out bool isBase);
+            if (model == null || !IsSpawned(model)) towers.Add((st, model, isBase));
+        }
+        int total = towers.Count;
 
-            var tower = PlaceTower(st, out bool placedFromBase);
+        Notify($"Loading \"{(string.IsNullOrEmpty(save.Name) ? "save" : save.Name)}\" ({total} towers)...");
+
+        var bridge = InGame.Bridge;
+        bool wasImmediate = bridge.IsImmediateMode;
+        bool immediate = !InGame.instance.IsCoop;
+        int placed = 0;
+
+        try
+        {
+            if (immediate) bridge.IsImmediateMode = true;
+
+            ClearExistingTowers();
             yield return null;
-            if (tower == null) continue;
-            placed++;
 
-            if (placedFromBase && !st.IsHero && !st.IsParagon)
+            GiveTempCash();
+            yield return null;
+
+            foreach (var (st, model, placedFromBase) in towers)
             {
-                for (int path = 0; path < 3; path++)
+                if (InGame.instance == null || InGame.Bridge == null) yield break;
+
+                var tower = PlaceTower(st, model, out bool requested);
+                yield return null;
+
+                for (int frame = 0; tower == null && requested && !immediate && frame < WaitFrames; frame++)
                 {
-                    int target = TierForPath(st, path);
-                    for (int tier = 0; tier < target; tier++)
+                    tower = FindTowerAt(st);
+                    if (tower == null) yield return null;
+                }
+
+                if (tower == null)
+                {
+                    ModHelper.Warning<Mod>($"Couldn't place {st.FullName ?? st.BaseId} at ({st.X:0.#}, {st.Y:0.#}).");
+                    continue;
+                }
+                placed++;
+                if (st.Paragon != null) RestoreParagon(tower, st.Paragon);
+
+                if (placedFromBase && !st.IsHero && !st.IsParagon)
+                {
+                    for (int path = 0; path < 3; path++)
                     {
-                        DoUpgrade(tower, path);
-                        yield return new WaitForSeconds(0.05f);
+                        int target = TierForPath(st, path);
+                        for (int tier = 0; tier < target; tier++)
+                        {
+                            DoUpgrade(tower, path);
+                            yield return new WaitForSeconds(0.05f);
+                        }
                     }
                 }
             }
 
-            yield return null;
+            SetCashAndLives(save);
+            RestoreRound(save);
+        }
+        finally
+        {
+            try { bridge.IsImmediateMode = wasImmediate; }
+            catch (Exception e) { ModHelper.Warning<Mod>(e); }
         }
 
-        SetCashAndLives(save);
-        RestoreRound(save);
-
         string roundNote = save.Round > 0 ? $", round {save.Round}" : "";
-        Notify($"Done. Restored {placed}/{save.Towers.Count} towers, " +
+        string start = placed == total
+            ? "Done."
+            : $"{total - placed} towers couldn't be placed (see the MelonLoader console).";
+        Notify($"{start} Restored {placed}/{total} towers, " +
                $"${(long)save.Cash}, {(long)save.Lives} lives{roundNote}.");
+    }
+
+    private static Tower FindTowerAt(SavedTower st)
+    {
+        try
+        {
+            foreach (var tts in InGame.instance.GetAllTowerToSim())
+            {
+                var tower = tts?.tower;
+                if (tower?.towerModel == null || tower.towerModel.baseId != st.BaseId) continue;
+
+                var pos = tower.Position.ToVector2();
+                if (Math.Abs(pos.x - st.X) < 0.1f && Math.Abs(pos.y - st.Y) < 0.1f) return tower;
+            }
+        }
+        catch (Exception e) { ModHelper.Warning<Mod>(e); }
+        return null;
+    }
+
+    private static SavedParagon ReadParagon(Tower tower)
+    {
+        try
+        {
+            var paragon = tower.entity.GetBehavior<ParagonTower>();
+            if (paragon == null) return null;
+
+            var info = paragon.investmentInfo;
+            return new SavedParagon
+            {
+                Degree = (int) paragon.GetCurrentDegree(),
+                Pops = info.powerFromPops,
+                Money = info.powerFromMoneySpent,
+                LowerTiers = info.powerFromNonTier5Tiers,
+                Tier5s = info.powerFromTier5Count,
+                Bonus = info.powerFromBonus,
+                Total = info.totalInvestment
+            };
+        }
+        catch (Exception e)
+        {
+            ModHelper.Warning<Mod>(e);
+            return null;
+        }
+    }
+
+    private static void RestoreParagon(Tower tower, SavedParagon saved)
+    {
+        try
+        {
+            var paragon = tower.entity.GetBehavior<ParagonTower>();
+            if (paragon == null) return;
+
+            var info = paragon.investmentInfo;
+            info.powerFromPops = saved.Pops;
+            info.powerFromMoneySpent = saved.Money;
+            info.powerFromNonTier5Tiers = saved.LowerTiers;
+            info.powerFromTier5Count = saved.Tier5s;
+            info.powerFromBonus = saved.Bonus;
+            info.totalInvestment = saved.Total;
+            paragon.investmentInfo = info;
+            paragon.UpdateDegree();
+
+            var degree = (int) paragon.GetCurrentDegree();
+            var name = tower.towerModel.baseId;
+            if (degree == saved.Degree) ModHelper.Msg<Mod>($"{name} paragon is back at degree {degree}.");
+            else ModHelper.Warning<Mod>($"{name} paragon should be degree {saved.Degree}, but it's {degree}.");
+        }
+        catch (Exception e) { ModHelper.Warning<Mod>(e); }
     }
 
     private static void GiveTempCash()
     {
-        try { InGame.instance.AddCash(10_000_000); }
+        try { InGame.instance.AddCash(1_000_000_000); }
         catch (Exception e) { ModHelper.Warning<Mod>(e); }
     }
 
-    private static Tower PlaceTower(SavedTower st, out bool placedFromBase)
+    private static bool IsSpawned(TowerModel model) =>
+        model.isSubTower || model.HasBehavior<DroneIdleModel>();
+
+    private static TowerModel FindModel(SavedTower st, out bool isBase)
     {
-        placedFromBase = false;
+        isBase = false;
         try
         {
-            var gameModel = InGame.instance.GetGameModel();
+            var gameModel = InGame.instance != null ? InGame.instance.GetGameModel() : Game.instance.model;
             if (gameModel == null) return null;
 
             TowerModel model = null;
@@ -257,11 +368,38 @@ public static class GameStateManager
             if (model == null && !string.IsNullOrEmpty(st.BaseId))
             {
                 model = gameModel.GetTower(st.BaseId);
-                placedFromBase = true;
+                isBase = true;
             }
+            return model;
+        }
+        catch (Exception e)
+        {
+            ModHelper.Warning<Mod>(e);
+            return null;
+        }
+    }
 
-            if (model == null) return null;
+    public readonly record struct RealTower(SavedTower Saved, TowerModel Model);
 
+    public static List<RealTower> RealTowers(SavedGame save)
+    {
+        var result = new List<RealTower>();
+        foreach (var st in save.Towers)
+        {
+            if (st == null) continue;
+            var model = FindModel(st, out _);
+            if (model != null && !IsSpawned(model)) result.Add(new RealTower(st, model));
+        }
+        return result;
+    }
+
+    private static Tower PlaceTower(SavedTower st, TowerModel model, out bool requested)
+    {
+        requested = false;
+        if (model == null) return null;
+        try
+        {
+            requested = true;
             var tts = ModTest.CreateTowerAt(InGame.Bridge, new Vector2(st.X, st.Y), model, true, true, -1);
             return tts?.tower;
         }
@@ -288,7 +426,6 @@ public static class GameStateManager
     {
         try
         {
-
             InGame.instance.SetCash(save.Cash);
 
             double cur = InGame.instance.GetHealth();
@@ -305,7 +442,6 @@ public static class GameStateManager
     {
         try
         {
-
             var towers = new List<Tower>();
             foreach (var tts in InGame.instance.GetAllTowerToSim())
             {
@@ -371,6 +507,6 @@ public static class GameStateManager
     {
         ModHelper.Msg<Mod>(msg);
         try { Il2CppAssets.Scripts.Unity.Game.instance?.ShowMessage(msg); }
-        catch {  }
+        catch { }
     }
 }

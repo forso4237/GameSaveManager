@@ -42,7 +42,7 @@ public static class SaveStore
         string.Equals(segment, ImportsDir, StringComparison.OrdinalIgnoreCase) ||
         string.Equals(segment, "imported", StringComparison.OrdinalIgnoreCase);
 
-    private static bool IsLegacy(string folder) =>
+    public static bool IsLegacy(string folder) =>
         string.IsNullOrWhiteSpace(folder) ||
         string.Equals(folder, LegacyFolder, StringComparison.OrdinalIgnoreCase);
 
@@ -134,7 +134,6 @@ public static class SaveStore
 
             if (string.IsNullOrEmpty(rel))
             {
-
                 result.RemoveAll(n => string.Equals(n, DefaultFolder, StringComparison.OrdinalIgnoreCase));
                 result.Insert(0, DefaultFolder);
 
@@ -203,7 +202,10 @@ public static class SaveStore
         catch { return null; }
     }
 
-    public static SaveRef Write(string folder, string displayName, SavedGame data)
+    public static bool Exists(string folder, string displayName) =>
+        File.Exists(Path.Combine(DirFor(folder), SanitizeFileName(displayName) + ".json"));
+
+    public static SaveRef Write(string folder, string displayName, SavedGame data, bool keepBoth = false)
     {
         try
         {
@@ -214,6 +216,11 @@ public static class SaveStore
             if (string.IsNullOrEmpty(folder)) folder = DefaultFolder;
 
             displayName = string.IsNullOrWhiteSpace(displayName) ? "Save" : displayName.Trim();
+            if (keepBoth)
+            {
+                var plain = displayName;
+                for (int n = 2; Exists(folder, displayName); n++) displayName = $"{plain} ({n})";
+            }
             data.Name = displayName;
             data.Folder = folder;
 
@@ -224,6 +231,24 @@ public static class SaveStore
             File.WriteAllText(path, JsonSerializer.Serialize(data, JsonPretty));
 
             return new SaveRef { Folder = folder, FilePath = path, Data = data };
+        }
+        catch (Exception e) { ModHelper.Error<Mod>(e); return null; }
+    }
+
+    public static SaveRef Rename(SaveRef save, string newName)
+    {
+        try
+        {
+            if (save == null || save.DisplayName == newName) return save;
+            var oldPath = save.FilePath;
+            var folder = IsLegacy(save.Folder) ? DefaultFolder : save.Folder;
+
+            var sameFile = string.Equals(Path.Combine(DirFor(folder), SanitizeFileName(newName) + ".json"), oldPath,
+                StringComparison.OrdinalIgnoreCase);
+            var renamed = Write(folder, newName, save.Data, !sameFile);
+
+            if (renamed != null && !sameFile) File.Delete(oldPath);
+            return renamed;
         }
         catch (Exception e) { ModHelper.Error<Mod>(e); return null; }
     }
@@ -265,7 +290,7 @@ public static class SaveStore
             {
                 data.Folder = destFolder;
                 try { File.WriteAllText(destPath, JsonSerializer.Serialize(data, JsonPretty)); }
-                catch {  }
+                catch { }
             }
 
             return new SaveRef { Folder = destFolder, FilePath = destPath, Data = data };
@@ -371,7 +396,7 @@ public static class SaveStore
                     ? Path.GetFileNameWithoutExtension(file)
                     : data.Name;
 
-                if (Write(targetFolder, name, data) != null)
+                if (Write(targetFolder, name, data, true) != null)
                 {
                     count++;
                     try
@@ -379,7 +404,7 @@ public static class SaveStore
                         Directory.CreateDirectory(done);
                         File.Move(file, Path.Combine(done, Path.GetFileName(file)), true);
                     }
-                    catch {  }
+                    catch { }
                 }
             }
         }

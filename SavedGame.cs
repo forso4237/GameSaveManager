@@ -5,7 +5,6 @@ namespace GameSaveManager;
 
 public class SavedGame
 {
-
     public string Name { get; set; }
     public string Folder { get; set; }
 
@@ -22,7 +21,6 @@ public class SavedGame
 
 public class SavedTower
 {
-
     public string BaseId { get; set; }
     public string FullName { get; set; }
 
@@ -35,4 +33,18 @@ public class SavedTower
     public int Tier0 { get; set; }
     public int Tier1 { get; set; }
     public int Tier2 { get; set; }
+
+    public SavedParagon Paragon { get; set; }
+}
+
+public class SavedParagon
+{
+    public int Degree { get; set; }
+
+    public float Pops { get; set; }
+    public float Money { get; set; }
+    public float LowerTiers { get; set; }
+    public float Tier5s { get; set; }
+    public float Bonus { get; set; }
+    public float Total { get; set; }
 }

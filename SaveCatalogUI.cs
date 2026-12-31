@@ -1,504 +1,505 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
+using System.Linq;
 using BTD_Mod_Helper;
+using BTD_Mod_Helper.Api;
 using BTD_Mod_Helper.Api.Components;
 using BTD_Mod_Helper.Api.Enums;
-using Il2CppAssets.Scripts.Unity.UI_New;
+using Il2CppAssets.Scripts;
+using Il2CppAssets.Scripts.Unity.Menu;
+using Il2CppAssets.Scripts.Unity.UI_New.InGame;
+using Il2CppAssets.Scripts.Unity.UI_New.Settings;
 using Il2CppTMPro;
+using MelonLoader;
 using UnityEngine;
 using UnityEngine.EventSystems;
 using Mod = GameSaveManager.GameSaveManager;
+using Object = Il2CppSystem.Object;
 
 namespace GameSaveManager;
 
-public static class SaveCatalogUI
+public enum SaveSort
 {
-    private const string RootName = "GameSaveManagerCatalog";
+    Newest,
+    Round,
+    Map
+}
 
-    private const string FolderMark = "";
+public class SavesMenu : ModGameMenu<HotkeysScreen>
+{
+    private const float Width = 3500, Height = 1800, MenuY = -95;
+    private const int CardsPerRow = 4;
+    private const float CardWidth = 790, CardHeight = 625, CardGap = 36;
 
-    private static string _current = SaveStore.DefaultFolder;
+    private ModHelperPanel _root;
+    private ModHelperPanel _page;
+    private ModHelperScrollPanel _grid;
+    private string _folder = SaveStore.DefaultFolder;
+    private string _search = "";
 
-    private static readonly List<(RectTransform rect, string dest)> _dropTargets = new();
-    private static readonly List<object> _keepAlive = new();
-    private static RectTransform _panelRect;
-    private static ModHelperComponent _ghost;
-    private static bool _dragging;
-    private static bool _dragIsFolder;
-    private static string _dragFolder;
-    private static SaveRef _dragSave;
-
-    public static void Open()
+    public static void OpenMenu()
     {
-        try
+        var menus = MenuManager.instance;
+        if (menus == null || GetInstance<SavesMenu>().IsOpen && menus.MenuInStack(SceneNames.HotkeysUI)) return;
+
+        if (InGame.instance != null && !menus.MenuInStack(SceneNames.PauseScreenUI))
         {
-            if (CommonForegroundScreen.instance == null) return;
-            _current = (string) Mod.CurrentFolder;
-            if (string.IsNullOrWhiteSpace(_current)) _current = SaveStore.DefaultFolder;
-            Build();
+            GameStateManager.Notify("Pause the game first, then open your saves.");
+            return;
         }
-        catch (Exception e) { ModHelper.Warning<Mod>(e); }
+        MelonCoroutines.Start(OpenRoutine());
     }
 
-    private static void Build()
+    private static IEnumerator OpenRoutine()
     {
-        try
+        var menus = MenuManager.instance;
+        if (menus.MenuInStack(SceneNames.HotkeysUI))
         {
-            if (CommonForegroundScreen.instance == null) return;
-            Close();
-            ClearDrag();
-            _dropTargets.Clear();
-            _keepAlive.Clear();
-            PersistCurrent();
+            menus.CloseCurrentMenu();
+            for (var i = 0; i < 180 && (menus.IsTransitioning || menus.MenuInStack(SceneNames.HotkeysUI)); i++)
+                yield return null;
+            if (menus.MenuInStack(SceneNames.HotkeysUI)) yield break;
+        }
+        Open<SavesMenu>();
+    }
 
-            bool atRoot = AtRoot();
-            var childFolders = SaveStore.ListChildFolders(_current);
-            var saves = atRoot ? new List<SaveRef>() : SaveStore.ListSaves(_current);
+    public static void CloseMenu()
+    {
+        if (MenuManager.instance != null && GetInstance<SavesMenu>().IsOpen) MenuManager.instance.CloseCurrentMenu();
+    }
 
-            var parent = CommonForegroundScreen.instance.transform;
-            var panel = parent.gameObject.AddModHelperPanel(
-                new Info(RootName, 0, 0, 1180, 940, new Vector2(0.5f, 0.5f)),
-                VanillaSprites.MainBGPanelBlue);
-            panel.gameObject.transform.SetAsLastSibling();
-            _panelRect = panel.GetComponent<RectTransform>();
+    public static bool HandleEscape()
+    {
+        if (SaveDialogs.IsOpen)
+        {
+            SaveDialogs.Close();
+            return true;
+        }
 
-            panel.AddText(new Info("Title", 0, 410, 760, 64), "Save Catalog", 52f);
-            panel.AddText(new Info("Path", 0, 352, 1000, 48), Breadcrumb(), 30f);
+        var menu = GetInstance<SavesMenu>();
+        if (!menu.IsOpen || menu.Closing || menu._page == null) return false;
 
-            var close = panel.AddButton(
-                new Info("Close", 535, 410, 90, 90), VanillaSprites.RedBtn, new Action(Close));
-            close.AddText(new Info("X", InfoPreset.FillParent), "X", 48f);
+        if (menu._grid == null) menu.ShowGrid();
+        else if (menu._search != "")
+        {
+            menu._search = "";
+            menu.ShowGrid();
+        }
+        else if (!IsSection(menu._folder)) menu.GoTo(ParentOf(menu._folder));
+        else return false;
 
-            if (!atRoot)
+        MenuManager.instance.buttonClick3Sound?.Play("ClickSounds");
+        return true;
+    }
+
+    public override bool OnMenuOpened(Object data)
+    {
+        GameMenu.gameObject.DestroyAllChildren();
+        GameMenu.saved = true;
+
+        var header = CommonForegroundHeader;
+        if (header != null) header.SetText("Saved Games");
+
+        _root = GameMenu.gameObject.AddModHelperPanel(new Info("SavesRoot", InfoPreset.FillParent));
+        _page = null;
+        _search = "";
+        _folder = Mod.CurrentFolder;
+        if (!SaveStore.ListFolders().Contains(_folder)) _folder = SaveStore.DefaultFolder;
+
+        ShowGrid();
+        return true;
+    }
+
+    public override void OnMenuClosed()
+    {
+        StopDrag();
+        SaveDialogs.Close();
+    }
+
+    private ModHelperPanel NewPage(string name)
+    {
+        StopDrag();
+        _dropTargets.Clear();
+        _keepAlive.Clear();
+        if (_page != null)
+        {
+            _page.gameObject.SetActive(false);
+            _page.gameObject.Destroy();
+        }
+        _page = _root.AddPanel(new Info(name, 0, MenuY * Kit.Scale, Width, Height), Kit.Window);
+        _page.transform.localScale = Vector3.one * Kit.Scale;
+        return _page;
+    }
+
+    private static string TopFolder(string path) => path.Split('/')[0];
+    private static string LeafName(string path) => path.Substring(path.LastIndexOf('/') + 1);
+    private static string ParentOf(string path) => path.Contains('/') ? path.Substring(0, path.LastIndexOf('/')) : "";
+
+    private void GoTo(string folder)
+    {
+        _folder = folder;
+        if (!SaveStore.IsLegacy(folder)) Mod.CurrentFolder.SetValueAndSave(folder);
+        ShowGrid();
+    }
+
+    private void ShowGrid()
+    {
+        var page = NewPage("Grid");
+        const float top = Height / 2;
+
+        var tabs = page.AddScrollPanel(new Info("Tabs", -720, top - 120, 1880, 140), RectTransform.Axis.Horizontal, null, 14);
+        var strip = tabs.ScrollContent.RectTransform;
+        strip.anchorMin = new Vector2(0, 0);
+        strip.anchorMax = new Vector2(0, 1);
+        strip.pivot = new Vector2(0, 0.5f);
+        strip.anchoredPosition = Vector2.zero;
+        foreach (var folder in SaveStore.ListChildFolders(""))
+        {
+            var path = folder;
+            var tab = Kit.ChoiceButton(tabs.ScrollContent, new Info("Tab", Mathf.Clamp(150 + folder.Length * 36, 330, 720), 130),
+                folder, 64, TopFolder(_folder) == folder, () => GoTo(path));
+            if (!SaveStore.IsLegacy(folder)) _dropTargets.Add((tab.RectTransform, folder));
+        }
+        tabs.ScrollContent.AddButton(new Info("NewSection", 120), VanillaSprites.AddMoreBtn,
+            Kit.Safe(() => NewFolder("")));
+
+        var search = page.AddInputField(new Info("Search", 570, top - 120, 620, 120), _search, Kit.DarkInset,
+            new Action<string>(text =>
             {
-                var back = panel.AddButton(
-                    new Info("Back", -505, 410, 160, 88), VanillaSprites.BlueBtnLong,
-                    new Action(() => Navigate(Parent(_current))));
-                back.AddText(new Info("b", InfoPreset.FillParent), "< Back", 34f);
+                _search = (text ?? "").Trim();
+                FillGrid();
+            }), 60, TMP_InputField.CharacterValidation.None, TextAlignmentOptions.Left, "Search", 40);
+        search.InputField.characterLimit = 30;
 
-                _dropTargets.Add((back.GetComponent<RectTransform>(), Parent(_current)));
+        SaveSort sort = Mod.SortBy;
+        Kit.Button(page, new Info("Sort", 1075, top - 120, 350, 130), VanillaSprites.BlueBtnLong, sort.ToString(), 60, () =>
+        {
+            Mod.SortBy.SetValueAndSave((SaveSort) (((int) sort + 1) % 3));
+            ShowGrid();
+        });
+        Kit.Button(page, new Info("Import", 1470, top - 120, 390, 145), VanillaSprites.YellowBtnLong, "Import", 66,
+            () => SaveDialogs.Import(SaveStore.IsLegacy(_folder) ? SaveStore.DefaultFolder : _folder, ShowGrid));
+
+        var sheet = Kit.Box(page, new Info("Sheet", 0, -90, Width - 100, Height - 300), Kit.Inset);
+        var barY = (Height - 300) / 2 - 80;
+        var nested = _folder.Contains('/');
+        if (nested)
+        {
+            var up = sheet.AddButton(new Info("Up", -Width / 2 + 160, barY, 120), VanillaSprites.BackBtn,
+                Kit.Safe(() => GoTo(ParentOf(_folder))));
+            _dropTargets.Add((up.RectTransform, ParentOf(_folder)));
+        }
+        Kit.Text(sheet, new Info("Path", nested ? -560 : -640, barY, 1900, 100), nested ? _folder.Replace("/", "  /  ") : CountText(_folder), 70,
+            align: TextAlignmentOptions.Left);
+
+        if (!SaveStore.IsLegacy(_folder))
+        {
+            Kit.Button(sheet, new Info("AddInside", _folder == SaveStore.DefaultFolder ? 1405 : 1060, barY, 480, 125), VanillaSprites.BlueBtnLong, "New Folder", 56,
+                () => NewFolder(_folder));
+            if (_folder != SaveStore.DefaultFolder)
+            {
+                Kit.Button(sheet, new Info("DeleteFolder", 1480, barY, 330, 125), VanillaSprites.RedBtnLong, "Delete", 56,
+                    DeleteFolder);
             }
-
-            var importFile = panel.AddButton(
-                new Info("ImpFile", -370, 270, 350, 80), VanillaSprites.BlueBtnLong,
-                new Action(ImportFiles));
-            importFile.AddText(new Info("L", InfoPreset.FillParent), "Import files", 34f);
-
-            var importCode = panel.AddButton(
-                new Info("ImpCode", 0, 270, 350, 80), VanillaSprites.BlueBtnLong,
-                new Action(() => SaveDialogs.OpenCodeImport(TargetFolder(), new Action(Refresh))));
-            importCode.AddText(new Info("L", InfoPreset.FillParent), "Import code", 34f);
-
-            var exportsFolder = panel.AddButton(
-                new Info("ExpDir", 370, 270, 350, 80), VanillaSprites.BlueBtnLong,
-                new Action(ShowExportsFolder));
-            exportsFolder.AddText(new Info("L", InfoPreset.FillParent), "Export folder", 32f);
-
-            var list = panel.AddScrollPanel(
-                new Info("List", 0, -120, 1110, 560, new Vector2(0.5f, 0.5f)),
-                RectTransform.Axis.Vertical, VanillaSprites.BlueInsertPanelRound, 18, 18);
-
-            list.AddScrollContent(MakeNewFolderRow());
-
-            foreach (var child in childFolders)
-                list.AddScrollContent(MakeFolderRow(child));
-
-            if (childFolders.Count == 0 && saves.Count == 0)
-                list.AddScrollContent(MakeMessageRow(
-                    "Nothing here yet. Make a folder, or save a game (F6) to add one."));
-
-            foreach (var save in saves)
-                list.AddScrollContent(MakeSaveRow(save));
         }
-        catch (Exception e) { ModHelper.Warning<Mod>(e); }
+
+        _grid = sheet.AddScrollPanel(new Info("Cards", 0, -70, Width - 140, Height - 460), RectTransform.Axis.Vertical, null,
+            CardGap, 20);
+        FillGrid();
     }
 
-    public static void Close()
+    private void FillGrid()
     {
-        try
+        if (_grid == null) return;
+        _grid.ScrollContent.gameObject.DestroyAllChildren();
+        _dropTargets.RemoveAll(t => t.IsCard);
+
+        var cards = new List<ModHelperComponent>();
+        var searching = _search != "";
+        if (!searching) cards.AddRange(SaveStore.ListChildFolders(_folder).Select(FolderCard));
+
+        var saves = searching
+            ? SaveStore.ListFolders().SelectMany(SaveStore.ListSaves).Where(Matches)
+            : SaveStore.ListSaves(_folder);
+        cards.AddRange(Sorted(saves).Select(SaveCard));
+
+        if (InGame.instance != null && !searching && !SaveStore.IsLegacy(_folder)) cards.Add(NewSaveCard());
+
+        if (cards.Count == 0)
         {
-            if (CommonForegroundScreen.instance == null) return;
-            var existing = CommonForegroundScreen.instance.transform.FindChild(RootName);
-            if (existing != null)
+            var empty = ModHelperPanel.Create(new Info("Empty", Width - 220, 500));
+            Kit.Text(empty, new Info("Text", InfoPreset.FillParent),
+                searching ? "No saves match that." : "Nothing here yet. Press F6 in a game to save it.", 80);
+            _grid.AddScrollContent(empty);
+            return;
+        }
+
+        for (var i = 0; i < cards.Count; i += CardsPerRow)
+        {
+            var row = ModHelperPanel.Create(
+                new Info("Row", CardsPerRow * CardWidth + (CardsPerRow - 1) * CardGap, CardHeight), null,
+                RectTransform.Axis.Horizontal, CardGap);
+            foreach (var card in cards.Skip(i).Take(CardsPerRow)) row.Add(card);
+            _grid.AddScrollContent(row);
+        }
+        _grid.ScrollRect.verticalNormalizedPosition = 1;
+    }
+
+    private bool Matches(SaveRef save) =>
+        $"{save.DisplayName} {Kit.MapName(save.Data.Map)} {Kit.ModeName(save.Data)} {save.Data.Round}"
+            .Contains(_search, StringComparison.OrdinalIgnoreCase);
+
+    private static IEnumerable<SaveRef> Sorted(IEnumerable<SaveRef> saves) => (SaveSort) Mod.SortBy switch
+    {
+        SaveSort.Round => saves.OrderByDescending(s => s.Data.Round),
+        SaveSort.Map => saves.OrderBy(s => Kit.MapName(s.Data.Map)).ThenByDescending(s => s.Data.Round),
+        _ => saves.OrderByDescending(s => s.Data.SavedAtUtc)
+    };
+
+    private static ModHelperButton BlankCard(string name, string sprite, Action onClick)
+    {
+        return ModHelperButton.Create(new Info(name, CardWidth, CardHeight), sprite, Kit.Safe(onClick));
+    }
+
+    private ModHelperComponent NewSaveCard()
+    {
+        var card = BlankCard("NewSave", Kit.NewCard,
+            () => GameStateManager.Save(() => GoTo(Mod.CurrentFolder)));
+
+        Kit.Text(card, new Info("Plus", 0, 70, 460, 400), "+", 360);
+        Kit.Text(card, new Info("Label", 0, -CardHeight / 2 + 130, CardWidth - 80, 120), "Save This Match", 82);
+        return card;
+    }
+
+    private ModHelperComponent SaveCard(SaveRef save)
+    {
+        var card = BlankCard("Save", Kit.SaveCard, () =>
+        {
+            if (_ghost == null) ShowSave(save);
+        });
+        Kit.CardFace(card, save.Data, save.DisplayName, Kit.Age(save.Data.SavedAtUtc), CardWidth, CardHeight);
+        MakeDraggable(card, save.DisplayName, dest => SaveStore.MoveSave(save, dest) != null);
+        return card;
+    }
+
+    private ModHelperComponent FolderCard(string path)
+    {
+        var card = BlankCard("Folder", Kit.FolderCard, () =>
+        {
+            if (_ghost == null) GoTo(path);
+        });
+
+        var saves = SavesInside(path);
+        var maps = saves.Select(s => s.Data.Map).Where(m => !string.IsNullOrEmpty(m)).Distinct().Take(4).ToList();
+
+        const float areaW = CardWidth - 68, areaH = CardHeight - 160, gap = 20;
+        var columns = maps.Count > 1 ? 2 : 1;
+        var rows = maps.Count > 2 ? 2 : 1;
+        var picW = (areaW - gap * (columns - 1)) / columns;
+        var picH = (areaH - gap * (rows - 1)) / rows;
+        for (var i = 0; i < maps.Count; i++)
+        {
+            var x = (i % columns - (columns - 1) / 2f) * (picW + gap);
+            var y = 47 + ((rows - 1) / 2f - i / columns) * (picH + gap);
+            Kit.MapPicture(card, new Info("Map" + i, x, y, picW, picH), maps[i]);
+        }
+
+        Kit.Text(card, new Info("Name", -150, -CardHeight / 2 + 65, CardWidth - 340, 100), LeafName(path), 64,
+            align: TextAlignmentOptions.Left);
+        Kit.Text(card, new Info("Count", CardWidth / 2 - 165, -CardHeight / 2 + 65, 270, 80), saves.Count == 1 ? "1 save" : $"{saves.Count} saves", 52, Kit.Cream,
+            TextAlignmentOptions.Right);
+
+        if (!SaveStore.IsLegacy(path))
+        {
+            MakeDraggable(card, LeafName(path), dest => SaveStore.MoveFolder(path, dest));
+            _dropTargets.Add(new DropTarget(card.RectTransform, path, true));
+        }
+        return card;
+    }
+
+    private static List<SaveRef> SavesInside(string path) => SaveStore.ListFolders()
+        .Where(f => f == path || f.StartsWith(path + "/")).SelectMany(SaveStore.ListSaves).ToList();
+
+    private static string CountText(string path)
+    {
+        var folders = SaveStore.ListChildFolders(path).Count;
+        var saves = SavesInside(path).Count;
+        var text = saves == 1 ? "1 save" : $"{saves} saves";
+        return folders == 0 ? text : text + (folders == 1 ? ", 1 folder" : $", {folders} folders");
+    }
+
+    private static bool IsSection(string path) => !path.Contains('/');
+
+    private void NewFolder(string parent)
+    {
+        var kind = parent == "" ? "Section" : "Folder";
+        SaveDialogs.AskName(parent == "" ? "New Section" : $"New Folder in {LeafName(parent)}", "", $"Make {kind}", name =>
+        {
+            var path = SaveStore.CombineFolder(parent, name);
+            if (SaveStore.CreateFolder(path)) GoTo(path);
+            else GameStateManager.Notify($"That {kind.ToLower()} name can't be used.");
+        });
+    }
+
+    private void DeleteFolder()
+    {
+        var path = _folder;
+        var kind = IsSection(path) ? "section" : "folder";
+        var saves = SavesInside(path).Count;
+        SaveDialogs.Confirm($"Delete this {kind}?",
+            saves == 0
+                ? $"\"{LeafName(path)}\" has no saves in it."
+                : $"\"{LeafName(path)}\" and its {(saves == 1 ? "1 save" : saves + " saves")} will be gone for good.",
+            "Delete", () =>
             {
-                existing.gameObject.name = RootName + "_old";
-                existing.gameObject.Destroy();
-            }
-        }
-        catch (Exception e) { ModHelper.Warning<Mod>(e); }
+                if (!SaveStore.DeleteFolder(path)) GameStateManager.Notify($"Couldn't delete that {kind}.");
+                GoTo(IsSection(path) ? SaveStore.DefaultFolder : ParentOf(path));
+            });
     }
 
-    private static void Refresh() => Build();
-
-    private static bool AtRoot() => string.IsNullOrEmpty(_current);
-
-    private static void Navigate(string path)
+    private void ShowSave(SaveRef save)
     {
-        _current = path ?? "";
-        PersistCurrent();
-        Build();
-    }
+        var page = NewPage("Save");
+        _grid = null;
+        var data = save.Data;
+        var towers = GameStateManager.RealTowers(data);
 
-    private static void PersistCurrent()
-    {
-        try
-        {
-            if (!string.IsNullOrEmpty(_current) &&
-                !string.Equals(_current, SaveStore.LegacyFolder, StringComparison.OrdinalIgnoreCase))
-                Mod.CurrentFolder.SetValueAndSave(_current);
-        }
-        catch (Exception e) { ModHelper.Warning<Mod>(e); }
-    }
+        const float mapHeight = Height - 160, mapWidth = 2030;
+        var frame = Kit.Box(page, new Info("MapFrame", -Width / 2 + 80 + mapWidth / 2, 0, mapWidth, mapHeight), Kit.DarkInset);
+        var map = frame.AddPanel(new Info("MapArea", 0, 0, mapWidth - 50, mapHeight - 50));
+        Kit.MapPicture(map, new Info("Map", InfoPreset.FillParent), data.Map);
+        DrawTowers(map, towers, mapWidth - 50, mapHeight - 50);
 
-    private static string TargetFolder()
-    {
-        if (AtRoot() || string.Equals(_current, SaveStore.LegacyFolder, StringComparison.OrdinalIgnoreCase))
-            return SaveStore.DefaultFolder;
-        return _current;
-    }
+        const float x = 1050, w = 1240, top = Height / 2;
+        Kit.Text(page, new Info("Name", x - 90, top - 150, w - 200, 170), save.DisplayName, 120,
+            align: TextAlignmentOptions.Left);
+        page.AddButton(new Info("Back", x + w / 2 - 80, top - 150, 170), VanillaSprites.BackBtn, Kit.Safe(ShowGrid));
 
-    private static string Parent(string path)
-    {
-        if (string.IsNullOrEmpty(path)) return "";
-        if (string.Equals(path, SaveStore.LegacyFolder, StringComparison.OrdinalIgnoreCase)) return "";
-        int i = path.LastIndexOf('/');
-        return i < 0 ? "" : path.Substring(0, i);
-    }
+        var kind = Kit.ModeName(data);
+        var where = Kit.MapName(data.Map) + (string.IsNullOrEmpty(data.Difficulty) ? "" : $", {data.Difficulty}");
+        if (kind != "" && kind != data.Difficulty) where += $", {kind}";
+        Kit.Text(page, new Info("Where", x, top - 275, w - 20, 90), where, 62, Kit.Cream, TextAlignmentOptions.Left);
 
-    private static string LeafName(string path)
-    {
-        if (string.IsNullOrEmpty(path)) return "";
-        if (string.Equals(path, SaveStore.LegacyFolder, StringComparison.OrdinalIgnoreCase))
-            return SaveStore.LegacyFolder;
-        int i = path.LastIndexOf('/');
-        return i < 0 ? path : path.Substring(i + 1);
-    }
+        var stats = Kit.Box(page, new Info("Stats", x, top - 640, w, 590), Kit.Inset);
+        Stat(stats, 0, VanillaSprites.StartRoundIcon, "Round", data.Round.ToString("N0"), w);
+        Stat(stats, 1, VanillaSprites.CoinIcon, "Cash", "$" + ((long) data.Cash).ToString("N0"), w);
+        Stat(stats, 2, VanillaSprites.LivesIcon, "Lives", ((long) data.Lives).ToString("N0"), w);
+        Stat(stats, 3, VanillaSprites.MonkeysIcon, "Towers", towers.Count.ToString("N0"), w);
 
-    private static string Breadcrumb()
-    {
-        if (AtRoot()) return "All folders";
-        return _current.Replace("/", "  /  ");
-    }
+        Kit.Button(page, new Info("Play", x, -245, w, 400), VanillaSprites.GreenBtnLong, "Play", 210, () => Launcher.Play(data));
 
-    private static void OnFolderCreated(string created) => Build();
-
-    private static void ConfirmDeleteFolder(string folderPath, int saveCount, int subCount)
-    {
-        string contents;
-        if (saveCount == 0 && subCount == 0)
-        {
-            contents = "It's empty.";
-        }
-        else
-        {
-            var parts = new List<string>();
-            if (saveCount > 0) parts.Add($"{saveCount} save{(saveCount == 1 ? "" : "s")}");
-            if (subCount > 0) parts.Add($"{subCount} folder{(subCount == 1 ? "" : "s")}");
-            contents = "It contains " + string.Join(" and ", parts) + " (and anything inside them).";
-        }
-
-        SaveDialogs.OpenConfirm(
-            "Delete folder?",
-            $"Delete \"{LeafName(folderPath)}\"?\n{contents}\nThis can't be undone.",
-            "Delete",
-            new Action(() =>
+        const float small = 595, row1 = -560, row2 = -745;
+        Kit.Button(page, new Info("Share", x - 322, row1, small, 175), VanillaSprites.BlueBtnLong, "Share", 76,
+            () => SaveDialogs.Share(save));
+        Kit.Button(page, new Info("Rename", x + 322, row1, small, 175), VanillaSprites.BlueBtnLong, "Rename", 76,
+            () => SaveDialogs.AskName("Rename Save", save.DisplayName, "Rename", name =>
             {
-                if (SaveStore.DeleteFolder(folderPath))
-                {
-                    GameStateManager.Notify($"Deleted folder \"{LeafName(folderPath)}\".");
-                    Build();
-                }
-                else
-                {
-                    GameStateManager.Notify("Couldn't delete that folder.");
-                }
+                var renamed = SaveStore.Rename(save, name);
+                if (renamed != null) ShowSave(renamed);
+            }));
+        Kit.Button(page, new Info("Move", x - 322, row2, small, 175), VanillaSprites.BlueBtnLong, "Move", 76,
+            () => SaveDialogs.PickFolder("Move Save To", folder =>
+            {
+                if (SaveStore.MoveSave(save, folder) != null) GoTo(folder);
+            }));
+        Kit.Button(page, new Info("Delete", x + 322, row2, small, 175), VanillaSprites.RedBtnLong, "Delete", 76,
+            () => SaveDialogs.Confirm("Delete this save?", $"\"{save.DisplayName}\" will be gone for good.", "Delete", () =>
+            {
+                SaveStore.Delete(save);
+                ShowGrid();
             }));
     }
 
-    private static void ImportFiles()
+    private static void Stat(ModHelperPanel panel, int row, string icon, string name, string value, float width)
     {
-        try
+        var y = 205 - row * 137;
+        var image = panel.AddImage(new Info(name + "Icon", -width / 2 + 100, y, 105), icon);
+        image.Image.preserveAspect = true;
+        image.Image.raycastTarget = false;
+        Kit.Text(panel, new Info(name, -170, y, 520, 100), name, 70, Kit.Cream, TextAlignmentOptions.Left);
+        Kit.Text(panel, new Info(name + "Value", width / 2 - 340, y, 590, 120), value, row == 0 ? 110 : 84,
+            align: TextAlignmentOptions.Right);
+    }
+
+    private static void DrawTowers(ModHelperPanel map, List<GameStateManager.RealTower> towers, float width, float height)
+    {
+        const float edgeX = 150, edgeY = 116;
+        var size = towers.Count > 60 ? 115 : towers.Count > 25 ? 145 : 185;
+
+        foreach (var tower in towers.OrderBy(t => t.Saved.Y))
         {
-            var target = TargetFolder();
-            int n = SaveStore.ImportFromFolder(target);
-            if (n > 0)
+            var portrait = Kit.HasPicture(tower.Model.portrait) ? tower.Model.portrait : tower.Model.icon;
+            if (!Kit.HasPicture(portrait)) continue;
+
+            var x = Mathf.Clamp(tower.Saved.X / edgeX, -0.97f, 0.97f) * width / 2;
+            var y = -Mathf.Clamp(tower.Saved.Y / edgeY, -0.97f, 0.97f) * height / 2;
+            var image = map.AddImage(new Info(tower.Model.baseId, x, y, size), "");
+            image.Image.SetSprite(portrait);
+            image.Image.preserveAspect = true;
+            image.Image.raycastTarget = false;
+        }
+    }
+
+    private readonly record struct DropTarget(RectTransform Rect, string Folder, bool IsCard)
+    {
+        public static implicit operator DropTarget((RectTransform rect, string folder) t) => new(t.rect, t.folder, false);
+    }
+
+    private readonly List<DropTarget> _dropTargets = new();
+    private readonly List<object> _keepAlive = new();
+    private ModHelperPanel _ghost;
+
+    private void MakeDraggable(ModHelperComponent card, string label, Func<string, bool> move)
+    {
+        var trigger = card.gameObject.AddComponent<EventTrigger>();
+        On(trigger, EventTriggerType.BeginDrag, _ =>
+        {
+            StopDrag();
+            _ghost = Kit.Box(_root, new Info("Ghost", 0, 0, 620, 130), Kit.DarkInset);
+            Kit.Text(_ghost, new Info("Text", InfoPreset.FillParent), label, 62);
+        });
+        On(trigger, EventTriggerType.Drag, pointer =>
+        {
+            if (_ghost != null && RectTransformUtility.ScreenPointToLocalPointInRectangle(_root.RectTransform,
+                    pointer.position, pointer.pressEventCamera, out var at))
+                _ghost.transform.localPosition = new Vector3(at.x, at.y, 0);
+        });
+        On(trigger, EventTriggerType.EndDrag, pointer =>
+        {
+            var target = _dropTargets.FirstOrDefault(t => t.Rect != null && t.Rect != card.RectTransform &&
+                RectTransformUtility.RectangleContainsScreenPoint(t.Rect, pointer.position, pointer.pressEventCamera));
+            StopDrag();
+            if (target.Rect == null) return;
+            if (move(target.Folder)) ShowGrid();
+            else GameStateManager.Notify("Can't move it there. That folder may already have one with the same name.");
+        });
+        On(trigger, EventTriggerType.Scroll, pointer =>
+        {
+            if (_grid != null) _grid.ScrollRect.OnScroll(pointer);
+        });
+    }
+
+    private void On(EventTrigger trigger, EventTriggerType type, Action<PointerEventData> action)
+    {
+        Action<BaseEventData> handler = data =>
+        {
+            try { action(data.Cast<PointerEventData>()); }
+            catch (Exception e)
             {
-                GameStateManager.Notify($"Imported {n} save{(n == 1 ? "" : "s")} into \"{target}\".");
-                Refresh();
+                ModHelper.Warning<Mod>(e);
+                StopDrag();
             }
-            else
-            {
-                GameStateManager.Notify("Drop .json saves into:\n" + SaveStore.ImportsPath);
-            }
-        }
-        catch (Exception e) { ModHelper.Warning<Mod>(e); }
-    }
-
-    private static void ShowExportsFolder()
-    {
-        try { GameStateManager.Notify("Exported saves are written to:\n" + SaveStore.ExportsPath); }
-        catch (Exception e) { ModHelper.Warning<Mod>(e); }
-    }
-
-    private static ModHelperPanel MakeNewFolderRow()
-    {
-        var row = ModHelperPanel.Create(new Info("NewFolderRow", 1070, 110), null);
-        var btn = row.AddButton(
-            new Info("New", 0, 0, 560, 92), VanillaSprites.GreenBtn,
-            new Action(() => SaveDialogs.OpenNewFolderPrompt(_current, new Action<string>(OnFolderCreated))));
-        btn.AddText(new Info("t", InfoPreset.FillParent), "+ New folder", 36f);
-        return row;
-    }
-
-    private static ModHelperPanel MakeFolderRow(string childPath)
-    {
-        int saveCount = SaveStore.ListSaves(childPath).Count;
-        int subCount = SaveStore.ListChildFolders(childPath).Count;
-        string meta = subCount > 0
-            ? $"{saveCount} save{(saveCount == 1 ? "" : "s")} \u00b7 {subCount} folder{(subCount == 1 ? "" : "s")}"
-            : $"{saveCount} save{(saveCount == 1 ? "" : "s")}";
-
-        var row = ModHelperPanel.Create(new Info("Folder_" + childPath, 1070, 120), null);
-
-        var btn = row.AddButton(
-            new Info("Open", -45, 0, 960, 104), VanillaSprites.BlueInsertPanel,
-            new Action(() => Navigate(childPath)));
-        btn.AddText(new Info("t", InfoPreset.FillParent),
-            $"{FolderMark}<b>{LeafName(childPath)}/</b>   <size=26>{meta}</size>",
-            36f, TextAlignmentOptions.Center);
-
-        var del = row.AddButton(
-            new Info("Del", 485, 0, 92, 92), VanillaSprites.RedBtn,
-            new Action(() => ConfirmDeleteFolder(childPath, saveCount, subCount)));
-        del.AddText(new Info("D", InfoPreset.FillParent), "X", 42f);
-
-        AddDragSource(btn, true, childPath, null);
-        _dropTargets.Add((btn.GetComponent<RectTransform>(), childPath));
-        return row;
-    }
-
-    private static ModHelperPanel MakeMessageRow(string text)
-    {
-        var row = ModHelperPanel.Create(new Info("MsgRow", 1070, 140), null);
-        row.AddText(new Info("Txt", InfoPreset.FillParent), text, 36f);
-        return row;
-    }
-
-    private static ModHelperPanel MakeSaveRow(SaveRef save)
-    {
-        var row = ModHelperPanel.Create(new Info("Row_" + save.DisplayName, 1070, 200),
-            VanillaSprites.BlueInsertPanel);
-
-        row.AddText(new Info("Info", -240, 0, 560, 180), Describe(save), 28f,
-            TextAlignmentOptions.Left);
-
-        var load = row.AddButton(
-            new Info("Load", 250, 45, 230, 92), VanillaSprites.GreenBtn,
-            new Action(() => { GameStateManager.LoadGame(save.Data); Close(); }));
-        load.AddText(new Info("L", InfoPreset.FillParent), "Load", 36f);
-
-        var del = row.AddButton(
-            new Info("Del", 445, 45, 92, 92), VanillaSprites.RedBtn,
-            new Action(() => { SaveStore.Delete(save); GameStateManager.Notify($"Deleted \"{save.DisplayName}\"."); Refresh(); }));
-        del.AddText(new Info("D", InfoPreset.FillParent), "X", 42f);
-
-        var code = row.AddButton(
-            new Info("Code", 250, -55, 230, 92), VanillaSprites.BlueBtnLong,
-            new Action(() => SaveDialogs.OpenCodeExport(save)));
-        code.AddText(new Info("C", InfoPreset.FillParent), "Code", 34f);
-
-        var file = row.AddButton(
-            new Info("File", 445, -55, 92, 92), VanillaSprites.BlueBtnSquare,
-            new Action(() => ExportFile(save)));
-        file.AddText(new Info("F", InfoPreset.FillParent), "File", 26f);
-
-        AddDragSource(row, false, null, save);
-        return row;
-    }
-
-    private static void ExportFile(SaveRef save)
-    {
-        try
-        {
-            var path = SaveStore.ExportToFile(save);
-            GameStateManager.Notify(path != null ? "Exported to:\n" + path : "Couldn't export that save.");
-        }
-        catch (Exception e) { ModHelper.Warning<Mod>(e); }
-    }
-
-    private static string Describe(SaveRef save)
-    {
-        var d = save.Data;
-        string map = string.IsNullOrEmpty(d.Map) ? "Unknown map" : d.Map;
-        string mode = string.IsNullOrEmpty(d.Difficulty) && string.IsNullOrEmpty(d.Mode)
-            ? ""
-            : $" ({Join(d.Difficulty, d.Mode)})";
-        string round = d.Round > 0 ? $"Round {d.Round} \u00b7 " : "";
-        string age = Age(d.SavedAtUtc);
-
-        return $"<b>{save.DisplayName}</b>\n{map}{mode}\n" +
-               $"{round}{d.Towers.Count} towers \u00b7 ${(long)d.Cash} \u00b7 {(long)d.Lives} lives{age}";
-    }
-
-    private static string Join(string a, string b)
-    {
-        if (string.IsNullOrEmpty(a)) return b ?? "";
-        if (string.IsNullOrEmpty(b)) return a;
-        return a + " / " + b;
-    }
-
-    private static string Age(DateTime savedUtc)
-    {
-        if (savedUtc == default) return "";
-        var span = DateTime.UtcNow - savedUtc;
-        string ago;
-        if (span.TotalMinutes < 1) ago = "just now";
-        else if (span.TotalHours < 1) ago = $"{(int)span.TotalMinutes}m ago";
-        else if (span.TotalDays < 1) ago = $"{(int)span.TotalHours}h ago";
-        else ago = $"{(int)span.TotalDays}d ago";
-        return " \u00b7 saved " + ago;
-    }
-
-    private static void AddDragSource(ModHelperComponent comp, bool isFolder, string folderPath, SaveRef save)
-    {
-        try
-        {
-            var go = comp.gameObject;
-            var trigger = go.GetComponent<EventTrigger>();
-            if (trigger == null) trigger = go.AddComponent<EventTrigger>();
-
-            Action<BaseEventData> begin = _ => BeginDrag(isFolder, folderPath, save);
-            Action<BaseEventData> drag = d => OnDrag(d);
-            Action<BaseEventData> end = d => OnEndDrag(d);
-
-            AddEntry(trigger, EventTriggerType.BeginDrag, begin);
-            AddEntry(trigger, EventTriggerType.Drag, drag);
-            AddEntry(trigger, EventTriggerType.EndDrag, end);
-
-            _keepAlive.Add(begin);
-            _keepAlive.Add(drag);
-            _keepAlive.Add(end);
-        }
-        catch (Exception e) { ModHelper.Warning<Mod>(e); }
-    }
-
-    private static void AddEntry(EventTrigger trigger, EventTriggerType type, Action<BaseEventData> cb)
-    {
+        };
+        _keepAlive.Add(handler);
         var entry = new EventTrigger.Entry { eventID = type };
-        entry.callback.AddListener(cb);
+        entry.callback.AddListener(handler);
         trigger.triggers.Add(entry);
     }
 
-    private static void BeginDrag(bool isFolder, string folderPath, SaveRef save)
+    private void StopDrag()
     {
-        try
-        {
-            _dragging = true;
-            _dragIsFolder = isFolder;
-            _dragFolder = folderPath;
-            _dragSave = save;
-
-            if (_panelRect == null) return;
-            string label = isFolder ? LeafName(folderPath) + "/" : (save?.DisplayName ?? "save");
-
-            var ghost = _panelRect.gameObject.AddModHelperPanel(
-                new Info("DragGhost", 0, 0, 380, 92, new Vector2(0.5f, 0.5f)),
-                VanillaSprites.BlueInsertPanel);
-            ghost.gameObject.transform.SetAsLastSibling();
-            ghost.AddText(new Info("t", InfoPreset.FillParent), label, 30f);
-            _ghost = ghost;
-        }
-        catch (Exception e) { ModHelper.Warning<Mod>(e); }
-    }
-
-    private static void OnDrag(BaseEventData data)
-    {
-        try
-        {
-            if (!_dragging || _ghost == null || _panelRect == null) return;
-            var ped = data.Cast<PointerEventData>();
-            if (RectTransformUtility.ScreenPointToLocalPointInRectangle(
-                    _panelRect, ped.position, CamFor(_panelRect), out var local))
-                _ghost.transform.localPosition = new Vector3(local.x, local.y, 0f);
-        }
-        catch (Exception e) { ModHelper.Warning<Mod>(e); }
-    }
-
-    private static void OnEndDrag(BaseEventData data)
-    {
-        try
-        {
-            if (!_dragging) { ClearDrag(); return; }
-
-            var ped = data.Cast<PointerEventData>();
-            string dest = null;
-            bool found = false;
-            foreach (var t in _dropTargets)
-            {
-                if (t.rect == null) continue;
-                if (RectTransformUtility.RectangleContainsScreenPoint(t.rect, ped.position, CamFor(t.rect)))
-                {
-                    dest = t.dest;
-                    found = true;
-                    break;
-                }
-            }
-
-            bool changed = false;
-            if (found)
-                changed = _dragIsFolder ? DoMoveFolder(_dragFolder, dest) : DoMoveSave(_dragSave, dest);
-
-            ClearDrag();
-            if (changed) Build();
-        }
-        catch (Exception e) { ModHelper.Warning<Mod>(e); ClearDrag(); }
-    }
-
-    private static bool DoMoveFolder(string src, string destParent)
-    {
-        string where = string.IsNullOrEmpty(destParent) ? "the top level" : destParent;
-        if (SaveStore.MoveFolder(src, destParent))
-        {
-            GameStateManager.Notify($"Moved \"{LeafName(src)}\" to {where}.");
-            return true;
-        }
-        GameStateManager.Notify("Can't move it there (a folder with that name may already exist).");
-        return false;
-    }
-
-    private static bool DoMoveSave(SaveRef save, string dest)
-    {
-        var moved = SaveStore.MoveSave(save, dest);
-        if (moved != null)
-        {
-            GameStateManager.Notify($"Moved \"{moved.DisplayName}\" to {moved.Folder}.");
-            return true;
-        }
-        GameStateManager.Notify("Couldn't move that save.");
-        return false;
-    }
-
-    private static void ClearDrag()
-    {
-        _dragging = false;
-        _dragIsFolder = false;
-        _dragFolder = null;
-        _dragSave = null;
-        if (_ghost != null)
-        {
-            try { _ghost.gameObject.Destroy(); } catch {  }
-            _ghost = null;
-        }
-    }
-
-    private static Camera CamFor(RectTransform rt)
-    {
-        try
-        {
-            var canvas = rt.GetComponentInParent<Canvas>();
-            if (canvas == null) return null;
-            return canvas.renderMode == RenderMode.ScreenSpaceOverlay ? null : canvas.worldCamera;
-        }
-        catch { return null; }
+        if (_ghost != null) _ghost.gameObject.Destroy();
+        _ghost = null;
     }
 }

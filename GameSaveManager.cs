@@ -13,52 +13,64 @@ using GameSaveManager;
 
 namespace GameSaveManager;
 
-public enum ButtonPlacement
-{
-    OnScreenDuringGame,
-    PauseMenuOnly,
-    Hidden
-}
-
 public class GameSaveManager : BloonsTD6Mod
 {
+    public static readonly ModSettingHotkey SaveHotkey = new(KeyCode.F6)
+    {
+        description = "Save the game you're in."
+    };
 
-    public static readonly ModSettingHotkey SaveHotkey = new(KeyCode.F6);
-    public static readonly ModSettingHotkey LoadHotkey = new(KeyCode.F7);
+    public static readonly ModSettingHotkey LoadHotkey = new(KeyCode.F7)
+    {
+        description = "Load your newest save."
+    };
+
+    public static readonly ModSettingHotkey MenuHotkey = new(KeyCode.F8)
+    {
+        description = "Open Saved Games, from the main menu or while paused."
+    };
+
+    public static readonly ModSettingBool MainMenuButton = new(true)
+    {
+        description = "Show the Play From Save button above Play on the main menu."
+    };
+
+    public static readonly ModSettingBool PauseMenuButton = new(true)
+    {
+        description = "Show a Saves button in the pause menu."
+    };
+
+    public static readonly ModSettingEnum<SaveSort> SortBy = new(SaveSort.Newest)
+    {
+        description = "The order of your saves. The button in Saved Games changes this too."
+    };
 
     public static readonly ModSettingString CurrentFolder = new(SaveStore.DefaultFolder)
     {
-        description = "The folder new saves go into by default. Switch it with the < > buttons or in the catalog."
+        description = "The folder new saves go into. It follows the last folder you opened."
     };
 
-    public static readonly ModSettingEnum<ButtonPlacement> ButtonLocation = new(ButtonPlacement.Hidden)
+    public static readonly ModSettingButton CatalogButton = new(new Action(SavesMenu.OpenMenu))
     {
-        description = "Hidden by default (hotkeys/menu only). Set to on-screen during the whole game, or only while the pause menu is open."
+        displayName = "Saved Games",
+        buttonText = "Open"
     };
-
-    public static readonly ModSettingButton SaveButton =
-        new(new Action(() => GameStateManager.Save())) { buttonText = "Save current game" };
-
-    public static readonly ModSettingButton LoadButton =
-        new(new Action(() => GameStateManager.QuickLoad())) { buttonText = "Quick-load latest save" };
-
-    public static readonly ModSettingButton CatalogButton =
-        new(new Action(() => SaveCatalogUI.Open())) { buttonText = "Open save catalog" };
 
     public override void OnApplicationStart()
     {
-        ModHelper.Msg<GameSaveManager>("Game Save Manager loaded! F6 = save (asks for a name), F7 = quick-load latest.");
+        ModHelper.Msg<GameSaveManager>("Game Save Manager loaded! F6 = save, F7 = load newest, F8 = open Saved Games.");
     }
 
     public override void OnUpdate()
     {
+        SaveLoadUI.UpdateMainMenu();
+
         if (SaveHotkey.JustPressed()) GameStateManager.Save();
         if (LoadHotkey.JustPressed()) GameStateManager.QuickLoad();
+        if (MenuHotkey.JustPressed()) SavesMenu.OpenMenu();
     }
 
-    public override void OnMatchStart() => SaveLoadUI.OnMatchStart();
-    public override void OnRestart() => SaveLoadUI.OnMatchStart();
-    public override void OnMatchEnd() => SaveLoadUI.OnMatchEnd();
-    public override void OnPauseScreenOpened(PauseScreen pauseScreen) => SaveLoadUI.OnPause(true);
-    public override void OnPauseScreenClosed(PauseScreen pauseScreen) => SaveLoadUI.OnPause(false);
+    public override void OnMainMenu() => SaveLoadUI.OnMainMenu();
+    public override void OnMatchStart() => Launcher.OnMatchStart();
+    public override void OnPauseScreenOpened(PauseScreen pauseScreen) => SaveLoadUI.OnPause(pauseScreen);
 }

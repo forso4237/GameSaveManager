@@ -27,308 +27,210 @@ internal static class Clipboard
 
 public static class SaveDialogs
 {
-    private const string NameRoot = "GSM_NameDialog";
-    private const string FolderRoot = "GSM_NewFolder";
-    private const string CodeExportRoot = "GSM_CodeExport";
-    private const string CodeImportRoot = "GSM_CodeImport";
-    private const string ConfirmRoot = "GSM_Confirm";
+    private const string RootName = "GSM_Dialog";
 
-    private static SavedGame _pending;
-    private static List<string> _folders = new();
-    private static int _folderIndex;
-    private static ModHelperText _folderLabel;
-    private static ModHelperInputField _nameField;
+    private static ModHelperPanel Window(string title, float width, float height)
+    {
+        Close();
+        var sheet = CommonForegroundScreen.instance.transform.gameObject.AddModHelperPanel(
+            new Info(RootName, InfoPreset.FillParent), VanillaSprites.WhitePixel);
+        sheet.Background.color = new Color(0, 0, 0, 0.72f);
+        sheet.transform.SetAsLastSibling();
 
-    public static void OpenNameDialog(SavedGame pending)
+        var window = sheet.AddPanel(new Info("Window", 0, 0, width, height), Kit.Window);
+        Kit.Text(window, new Info("Title", 0, height / 2 - 110, width - 340, 120), title, 100);
+        window.transform.localScale = Vector3.one * Kit.Scale;
+        window.AddButton(new Info("Close", width / 2 - 20, height / 2 - 20, 170), VanillaSprites.CloseBtn, Kit.Safe(Close));
+        return window;
+    }
+
+    public static bool IsOpen => CommonForegroundScreen.instance != null &&
+                                 CommonForegroundScreen.instance.transform.Find(RootName) != null;
+
+    public static void Close()
     {
         try
         {
             if (CommonForegroundScreen.instance == null) return;
-            _pending = pending;
-            CloseByName(NameRoot);
-
-            _folders = SaveStore.ListFolders();
-            var cur = (string) Mod.CurrentFolder;
-            _folderIndex = _folders.FindIndex(f => string.Equals(f, cur, StringComparison.OrdinalIgnoreCase));
-            if (_folderIndex < 0) _folderIndex = 0;
-
-            var parent = CommonForegroundScreen.instance.transform;
-            var panel = parent.gameObject.AddModHelperPanel(
-                new Info(NameRoot, 0, 0, 780, 540, new Vector2(0.5f, 0.5f)),
-                VanillaSprites.MainBGPanelBlue);
-            panel.gameObject.transform.SetAsLastSibling();
-
-            panel.AddText(new Info("Title", 0, 215, 700, 60), "Name this save", 48f);
-
-            panel.AddText(new Info("NameLbl", -250, 120, 240, 50), "Save name", 30f, TextAlignmentOptions.Left);
-            _nameField = panel.AddInputField(
-                new Info("NameInput", 60, 120, 420, 80),
-                GameStateManager.DefaultSaveName(pending),
-                VanillaSprites.BlueInsertPanelRound);
-
-            panel.AddText(new Info("FolderLbl", -250, 25, 240, 50), "Folder", 30f, TextAlignmentOptions.Left);
-
-            var prev = panel.AddButton(new Info("FPrev", -30, 25, 70, 70), VanillaSprites.BlueBtnSquare,
-                new Action(() => CycleFolder(-1)));
-            prev.AddText(new Info("l", InfoPreset.FillParent), "<", 44f);
-
-            _folderLabel = panel.AddText(new Info("FName", 130, 25, 240, 60), "", 32f);
-
-            var next = panel.AddButton(new Info("FNext", 290, 25, 70, 70), VanillaSprites.BlueBtnSquare,
-                new Action(() => CycleFolder(1)));
-            next.AddText(new Info("l", InfoPreset.FillParent), ">", 44f);
-
-            var newF = panel.AddButton(new Info("FNew", 60, -65, 420, 70), VanillaSprites.BrightBlueBtn,
-                new Action(OpenNewFolderFromNameDialog));
-            newF.AddText(new Info("l", InfoPreset.FillParent), "+ New folder", 32f);
-
-            UpdateFolderLabel();
-
-            var save = panel.AddButton(new Info("Save", -135, -180, 300, 95), VanillaSprites.GreenBtn,
-                new Action(ConfirmSave));
-            save.AddText(new Info("l", InfoPreset.FillParent), "Save", 44f);
-
-            var cancel = panel.AddButton(new Info("Cancel", 185, -180, 250, 95), VanillaSprites.RedBtn,
-                new Action(() => CloseByName(NameRoot)));
-            cancel.AddText(new Info("l", InfoPreset.FillParent), "Cancel", 40f);
+            var old = CommonForegroundScreen.instance.transform.Find(RootName);
+            if (old == null) return;
+            old.gameObject.name = RootName + "_old";
+            old.gameObject.SetActive(false);
+            old.gameObject.Destroy();
         }
         catch (Exception e) { ModHelper.Warning<Mod>(e); }
     }
 
-    private static void CycleFolder(int delta)
+    private static ModHelperInputField Input(ModHelperComponent parent, Info info, string value, int maxLength,
+        Action<string> onChange = null)
     {
-        if (_folders == null || _folders.Count == 0) return;
-        _folderIndex = (_folderIndex + delta + _folders.Count) % _folders.Count;
-        UpdateFolderLabel();
+        var field = parent.AddInputField(info, value, Kit.DarkInset, onChange, 72,
+            TMP_InputField.CharacterValidation.None, TextAlignmentOptions.Left, "", 45);
+        field.InputField.characterLimit = maxLength;
+        return field;
     }
 
-    private static string CurrentFolderName()
-    {
-        if (_folders == null || _folders.Count == 0) return SaveStore.DefaultFolder;
-        _folderIndex = Math.Clamp(_folderIndex, 0, _folders.Count - 1);
-        return _folders[_folderIndex];
-    }
+    private static string Read(ModHelperInputField field) => (field?.InputField?.text ?? "").Trim();
 
-    private static void UpdateFolderLabel()
+    public static void OpenSave(SavedGame pending, Action onSaved = null)
     {
-        try
+        if (CommonForegroundScreen.instance == null) return;
+        const float width = 2300, height = 1240, cardWidth = 860, cardHeight = 760;
+
+        var window = Window("Save This Game", width, height);
+        var name = GameStateManager.DefaultSaveName(pending);
+        var folder = StartFolder();
+
+        var card = Kit.Box(window, new Info("Card", -width / 2 + 100 + cardWidth / 2, -60, cardWidth, cardHeight), Kit.SaveCard);
+        var cardName = Kit.CardFace(card, pending, name, "", cardWidth, cardHeight);
+
+        const float right = 480, rightWidth = 1180;
+        var field = Input(window, new Info("Name", right, 235, rightWidth, 150), name, 40, text => cardName.SetText(text));
+
+        var folders = window.AddScrollPanel(new Info("Folders", right, -45, rightWidth, 340), RectTransform.Axis.Vertical,
+            Kit.Inset, 14, 20);
+        var buttons = new List<(string Path, ModHelperButton Button)>();
+        foreach (var path in SaveStore.ListFolders())
         {
-            if (_folderLabel == null) return;
-            var f = CurrentFolderName();
-            int n = SaveStore.ListSaves(f).Count;
-            _folderLabel.SetText(n > 0 ? $"{f} ({n})" : f);
+            if (SaveStore.IsLegacy(path)) continue;
+            var row = ModHelperPanel.Create(new Info("Row", rightWidth - 60, 110));
+            var thisPath = path;
+            var button = Kit.ChoiceButton(row, new Info("Folder", 0, 0, rightWidth - 60, 110), path.Replace("/", "  /  "), 56,
+                path == folder, () =>
+                {
+                    folder = thisPath;
+                    foreach (var (p, b) in buttons)
+                        Kit.SetSelected(b, p == folder);
+                });
+            buttons.Add((path, button));
+            folders.AddScrollContent(row);
         }
-        catch (Exception e) { ModHelper.Warning<Mod>(e); }
-    }
 
-    private static void ConfirmSave()
-    {
-        try
+        Kit.Button(window, new Info("Save", right, -400, 900, 270), VanillaSprites.GreenBtnLong, "Save", 130, () =>
         {
-            string name = (_nameField?.InputField?.text ?? "").Trim();
-            if (string.IsNullOrEmpty(name)) name = GameStateManager.DefaultSaveName(_pending);
+            var typed = Read(field);
+            if (typed == "") typed = GameStateManager.DefaultSaveName(pending);
 
-            string folder = CurrentFolderName();
-            if (string.Equals(folder, SaveStore.LegacyFolder, StringComparison.OrdinalIgnoreCase))
-                folder = SaveStore.DefaultFolder;
+            if (SaveStore.Exists(folder, typed))
+            {
+                Confirm("Replace that save?", $"There's already a save called \"{typed}\" in {folder}.", "Replace",
+                    () => Commit(typed));
+                return;
+            }
+            Close();
+            Commit(typed);
+        });
 
-            try { Mod.CurrentFolder.SetValueAndSave(folder); } catch {  }
-
-            GameStateManager.CommitSave(_pending, folder, name);
+        void Commit(string typed)
+        {
+            Mod.CurrentFolder.SetValueAndSave(folder);
+            GameStateManager.CommitSave(pending, folder, typed);
+            onSaved?.Invoke();
         }
-        catch (Exception e) { ModHelper.Warning<Mod>(e); }
-        finally { CloseByName(NameRoot); }
     }
 
-    private static void OpenNewFolderFromNameDialog()
+    private static string StartFolder()
     {
-        OpenNewFolderPrompt(CurrentFolderName(), created =>
+        string current = Mod.CurrentFolder;
+        var folders = SaveStore.ListFolders();
+        return folders.Contains(current) && !SaveStore.IsLegacy(current) ? current : SaveStore.DefaultFolder;
+    }
+
+    public static void Confirm(string title, string message, string yes, Action onYes)
+    {
+        if (CommonForegroundScreen.instance == null) return;
+        var window = Window(title, 1700, 820);
+        var text = Kit.Text(window, new Info("Message", 0, 40, 1480, 300), message, 66);
+        text.Text.enableWordWrapping = true;
+
+        Kit.Button(window, new Info("No", -390, -255, 640, 210), VanillaSprites.BlueBtnLong, "Cancel", 80, Close);
+        Kit.Button(window, new Info("Yes", 390, -255, 640, 210), VanillaSprites.RedBtnLong, yes, 80, () =>
         {
-            _folders = SaveStore.ListFolders();
-            int i = _folders.FindIndex(f => string.Equals(f, created, StringComparison.OrdinalIgnoreCase));
-            if (i >= 0) _folderIndex = i;
-            UpdateFolderLabel();
+            Close();
+            onYes?.Invoke();
         });
     }
 
-    public static void OpenNewFolderPrompt(string parentFolder, Action<string> onCreated)
+    public static void AskName(string title, string value, string ok, Action<string> onOk)
     {
-        try
+        if (CommonForegroundScreen.instance == null) return;
+        var window = Window(title, 1700, 760);
+        var field = Input(window, new Info("Name", 0, 40, 1400, 160), value, 40);
+        Kit.Button(window, new Info("Ok", 0, -220, 700, 220), VanillaSprites.GreenBtnLong, ok, 90, () =>
         {
-            if (CommonForegroundScreen.instance == null) return;
-            CloseByName(FolderRoot);
-
-            var parent = SaveStore.NormalizeFolder(parentFolder);
-
-            var parentLabel = string.IsNullOrEmpty(parent)
-                ? "the top level"
-                : parent;
-
-            var panel = CommonForegroundScreen.instance.transform.gameObject.AddModHelperPanel(
-                new Info(FolderRoot, 0, 0, 720, 420, new Vector2(0.5f, 0.5f)),
-                VanillaSprites.MainBGPanelBlue);
-            panel.gameObject.transform.SetAsLastSibling();
-
-            panel.AddText(new Info("Title", 0, 150, 620, 60), "New folder", 44f);
-            panel.AddText(new Info("Hint", 0, 95, 640, 50),
-                $"Will be created inside: {parentLabel}.  Use \"/\" to nest deeper.",
-                24f);
-
-            var input = panel.AddInputField(
-                new Info("Inp", 0, 25, 600, 80), "", VanillaSprites.BlueInsertPanelRound);
-
-            var create = panel.AddButton(new Info("Create", -135, -110, 260, 90), VanillaSprites.GreenBtn,
-                new Action(() =>
-                {
-                    var nm = (input?.InputField?.text ?? "").Trim();
-                    var full = SaveStore.CombineFolder(parent, nm);
-                    if (!string.IsNullOrEmpty(full) && SaveStore.CreateFolder(full))
-                        onCreated?.Invoke(full);
-                    CloseByName(FolderRoot);
-                }));
-            create.AddText(new Info("l", InfoPreset.FillParent), "Create", 38f);
-
-            var cancel = panel.AddButton(new Info("Cancel", 155, -110, 230, 90), VanillaSprites.RedBtn,
-                new Action(() => CloseByName(FolderRoot)));
-            cancel.AddText(new Info("l", InfoPreset.FillParent), "Cancel", 38f);
-        }
-        catch (Exception e) { ModHelper.Warning<Mod>(e); }
+            var typed = Read(field);
+            if (typed == "") return;
+            Close();
+            onOk(typed);
+        });
     }
 
-    public static void OpenCodeExport(SaveRef save)
+    public static void PickFolder(string title, Action<string> onPick)
     {
-        try
+        if (CommonForegroundScreen.instance == null) return;
+        var window = Window(title, 1500, 1300);
+        var list = window.AddScrollPanel(new Info("Folders", 0, -80, 1320, 960), RectTransform.Axis.Vertical,
+            Kit.Inset, 18, 28);
+        foreach (var path in SaveStore.ListFolders())
         {
-            if (CommonForegroundScreen.instance == null || save?.Data == null) return;
-            CloseByName(CodeExportRoot);
-
-            var code = SaveCodec.Encode(save.Data) ?? "";
-
-            var parent = CommonForegroundScreen.instance.transform;
-            var panel = parent.gameObject.AddModHelperPanel(
-                new Info(CodeExportRoot, 0, 0, 1040, 540, new Vector2(0.5f, 0.5f)),
-                VanillaSprites.MainBGPanelBlue);
-            panel.gameObject.transform.SetAsLastSibling();
-
-            panel.AddText(new Info("Title", 0, 205, 960, 60), $"Share code - {save.DisplayName}", 40f);
-            panel.AddText(new Info("Hint", 0, 140, 960, 50),
-                "This code holds the entire save. Copy it and share - anyone can paste it into Import from code.",
-                25f);
-
-            panel.AddInputField(new Info("Code", 0, 40, 940, 120), code, VanillaSprites.BlueInsertPanelRound);
-
-            var copy = panel.AddButton(new Info("Copy", -170, -130, 320, 95), VanillaSprites.GreenBtn,
-                new Action(() =>
-                {
-                    bool ok = Clipboard.Set(code);
-                    GameStateManager.Notify(ok
-                        ? "Code copied to clipboard."
-                        : "Couldn't reach the clipboard - select the text above and copy it manually.");
-                }));
-            copy.AddText(new Info("l", InfoPreset.FillParent), "Copy", 40f);
-
-            var close = panel.AddButton(new Info("Close", 190, -130, 250, 95), VanillaSprites.RedBtn,
-                new Action(() => CloseByName(CodeExportRoot)));
-            close.AddText(new Info("l", InfoPreset.FillParent), "Close", 40f);
-        }
-        catch (Exception e) { ModHelper.Warning<Mod>(e); }
-    }
-
-    public static void OpenCodeImport(string targetFolder, Action onImported)
-    {
-        try
-        {
-            if (CommonForegroundScreen.instance == null) return;
-            CloseByName(CodeImportRoot);
-
-            var parent = CommonForegroundScreen.instance.transform;
-            var panel = parent.gameObject.AddModHelperPanel(
-                new Info(CodeImportRoot, 0, 0, 1040, 560, new Vector2(0.5f, 0.5f)),
-                VanillaSprites.MainBGPanelBlue);
-            panel.gameObject.transform.SetAsLastSibling();
-
-            panel.AddText(new Info("Title", 0, 220, 960, 60), "Import from code", 44f);
-            panel.AddText(new Info("Hint", 0, 155, 960, 50),
-                $"Paste a code into the box (Ctrl+V) and Import, or import straight from your clipboard. Lands in: {targetFolder}.",
-                25f);
-
-            var input = panel.AddInputField(new Info("Inp", 0, 55, 940, 120), "", VanillaSprites.BlueInsertPanelRound);
-
-            var importTyped = panel.AddButton(new Info("ImpTyped", -255, -110, 400, 95), VanillaSprites.GreenBtn,
-                new Action(() =>
-                {
-                    var code = (input?.InputField?.text ?? "").Trim();
-                    if (GameStateManager.ImportCode(code, targetFolder))
-                    {
-                        onImported?.Invoke();
-                        CloseByName(CodeImportRoot);
-                    }
-                }));
-            importTyped.AddText(new Info("l", InfoPreset.FillParent), "Import pasted code", 30f);
-
-            var importClip = panel.AddButton(new Info("ImpClip", 130, -110, 320, 95), VanillaSprites.BrightBlueBtn,
-                new Action(() =>
-                {
-                    var code = Clipboard.Get();
-                    if (GameStateManager.ImportCode(code, targetFolder))
-                    {
-                        onImported?.Invoke();
-                        CloseByName(CodeImportRoot);
-                    }
-                }));
-            importClip.AddText(new Info("l", InfoPreset.FillParent), "From clipboard", 28f);
-
-            var close = panel.AddButton(new Info("Close", 410, -110, 150, 95), VanillaSprites.RedBtn,
-                new Action(() => CloseByName(CodeImportRoot)));
-            close.AddText(new Info("l", InfoPreset.FillParent), "X", 44f);
-        }
-        catch (Exception e) { ModHelper.Warning<Mod>(e); }
-    }
-
-    public static void OpenConfirm(string title, string message, string confirmLabel, Action onConfirm)
-    {
-        try
-        {
-            if (CommonForegroundScreen.instance == null) return;
-            CloseByName(ConfirmRoot);
-
-            var panel = CommonForegroundScreen.instance.transform.gameObject.AddModHelperPanel(
-                new Info(ConfirmRoot, 0, 0, 780, 440, new Vector2(0.5f, 0.5f)),
-                VanillaSprites.MainBGPanelBlue);
-            panel.gameObject.transform.SetAsLastSibling();
-
-            panel.AddText(new Info("Title", 0, 150, 700, 60), title, 44f);
-            panel.AddText(new Info("Msg", 0, 30, 700, 160), message, 30f);
-
-            var yes = panel.AddButton(new Info("Yes", -150, -130, 280, 95), VanillaSprites.RedBtn,
-                new Action(() =>
-                {
-                    CloseByName(ConfirmRoot);
-                    try { onConfirm?.Invoke(); }
-                    catch (Exception e) { ModHelper.Warning<Mod>(e); }
-                }));
-            yes.AddText(new Info("l", InfoPreset.FillParent), confirmLabel, 38f);
-
-            var no = panel.AddButton(new Info("No", 150, -130, 280, 95), VanillaSprites.BlueBtnLong,
-                new Action(() => CloseByName(ConfirmRoot)));
-            no.AddText(new Info("l", InfoPreset.FillParent), "Cancel", 38f);
-        }
-        catch (Exception e) { ModHelper.Warning<Mod>(e); }
-    }
-
-    private static void CloseByName(string name)
-    {
-        try
-        {
-            if (CommonForegroundScreen.instance == null) return;
-            var t = CommonForegroundScreen.instance.transform.FindChild(name);
-            if (t != null)
+            if (SaveStore.IsLegacy(path)) continue;
+            var thisPath = path;
+            var row = ModHelperPanel.Create(new Info("Row", 1240, 140));
+            Kit.ChoiceButton(row, new Info("Folder", 0, 0, 1240, 140), path.Replace("/", "  /  "), 66, false, () =>
             {
-
-                t.gameObject.name = name + "_old";
-                t.gameObject.Destroy();
-            }
+                Close();
+                onPick(thisPath);
+            });
+            list.AddScrollContent(row);
         }
-        catch (Exception e) { ModHelper.Warning<Mod>(e); }
+    }
+
+    public static void Share(SaveRef save)
+    {
+        if (CommonForegroundScreen.instance == null) return;
+        var window = Window("Share This Save", 1700, 900);
+        var result = Kit.Text(window, new Info("Result", 0, -310, 1500, 180),
+            "A code is one line of text. Send it to anyone.", 54);
+        result.Text.enableWordWrapping = true;
+
+        Kit.Button(window, new Info("Code", 0, 150, 900, 220), VanillaSprites.GreenBtnLong, "Copy Code", 90, () =>
+        {
+            var code = SaveCodec.Encode(save.Data);
+            result.SetText(code != null && Clipboard.Set(code) ? "Copied! Paste it anywhere." : "Couldn't copy the code.");
+        });
+        Kit.Button(window, new Info("File", 0, -90, 900, 220), VanillaSprites.BlueBtnLong, "Save As File", 90, () =>
+        {
+            var path = SaveStore.ExportToFile(save);
+            result.SetText(path != null ? $"Saved to {path}" : "Couldn't save the file.");
+        });
+    }
+
+    public static void Import(string folder, Action onDone)
+    {
+        if (CommonForegroundScreen.instance == null) return;
+        var window = Window("Import Saves", 1700, 900);
+        var result = Kit.Text(window, new Info("Result", 0, -310, 1500, 180),
+            $"Copy a code first, then press Paste Code. It goes into {folder}.", 54);
+        result.Text.enableWordWrapping = true;
+
+        Kit.Button(window, new Info("Code", 0, 150, 900, 220), VanillaSprites.GreenBtnLong, "Paste Code", 90, () =>
+        {
+            if (GameStateManager.ImportCode(Clipboard.Get(), folder))
+            {
+                Close();
+                onDone?.Invoke();
+            }
+            else result.SetText("That isn't a save code. Make sure you copied the whole thing.");
+        });
+        Kit.Button(window, new Info("File", 0, -90, 900, 220), VanillaSprites.BlueBtnLong, "Import Files", 90, () =>
+        {
+            var count = SaveStore.ImportFromFolder(folder);
+            if (count > 0)
+            {
+                Close();
+                onDone?.Invoke();
+            }
+            else result.SetText($"Put save files in {SaveStore.ImportsPath}, then press this again.");
+        });
     }
 }
